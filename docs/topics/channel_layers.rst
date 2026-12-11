@@ -281,6 +281,28 @@ the code above:
             self.send(text_data=event["text"])
 
 
+.. _channel-layer-delivery:
+
+Delivery Guarantees
+-------------------
+
+Channel layers deliver messages *at most once*. They do not store messages for
+consumers that are not connected, so a message can be lost if:
+
+* The client is disconnected or reconnecting when it is sent. A reconnected
+  client gets a new consumer with a new channel name, and only receives
+  messages sent after it joins its groups again.
+* The receiving channel is full. Layers have a per-channel capacity, and
+  ``group_send`` silently drops messages for channels that are over it.
+* The message expires before the consumer reads it.
+
+If your application cannot afford to miss messages, don't rely on the channel
+layer alone. A common pattern is to give each message an increasing sequence
+number and store it, so that when a client reconnects it can send the last
+number it received and get the messages it missed, or simply reload the full
+state from the server.
+
+
 Using Outside Of Consumers
 --------------------------
 

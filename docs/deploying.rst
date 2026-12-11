@@ -140,6 +140,120 @@ implementations documentation
 <https://asgi.readthedocs.io/en/latest/implementations.html#servers>`_.
 
 
+Scaling WebSockets
+------------------
+
+An idle WebSocket connection is cheap: a file descriptor, some memory and a
+periodic ping. The expensive parts are broadcasting a message to many clients
+and the limits imposed by the infrastructure in front of your application.
+These guidelines apply to any ASGI server.
+
+Scale with processes, not threads
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Each server process runs a single event loop, and Python code in that process
+runs on one CPU core at a time. Add capacity by running more processes, roughly
+one per CPU core, rather than more threads.
+
+Keep in mind that every connection in a process shares the same event loop and,
+for synchronous consumers, the same thread pool. A slow handler delays the other
+connections of its process, so move slow work (heavy queries, calls to external
+services) to a task queue and keep handlers short.
+
+Balance long-lived connections evenly
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When several processes accept connections from the same socket (for example,
+with a server's ``--workers`` option, or a supervisor passing a shared file
+descriptor), the operating system decides which process takes each new
+connection. With short HTTP requests this evens out quickly, but WebSocket
+connections stay open for hours, so some processes can end up holding several
+times more connections than others. A group broadcast is only as fast as the
+most loaded process.
+
+For WebSocket-heavy workloads, run each process on its own port and let the
+reverse proxy distribute connections. With nginx, ``least_conn`` sends each new
+connection to the process with the fewest active ones:
+
+.. code-block:: text
+
+    upstream channels-backend {
+        # Share connection counts between nginx worker processes
+        zone channels-backend 64k;
+        least_conn;
+        # max_fails=0 stops nginx from marking a process as down while it
+        # restarts during a deployment
+        server localhost:8000 max_fails=0;
+        server localhost:8001 max_fails=0;
+        server localhost:8002 max_fails=0;
+        server localhost:8003 max_fails=0;
+    }
+
+Without ``zone``, each nginx worker counts connections separately and the
+distribution is uneven again.
+
+Raise connection and file descriptor limits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every open WebSocket is a file descriptor in your server process, and a proxied
+WebSocket uses two connections in nginx: one to the client and one to the
+backend. Default limits are easy to hit and connections beyond them are refused:
+
+* nginx's ``worker_connections`` limits each worker process. With a single
+  worker and the common value of ``1024``, nginx cannot hold more than about
+  512 WebSockets.
+* The open files limit (``ulimit -n``) is often ``1024`` by default, including
+  in Docker containers. Raise it for both the proxy and the ASGI server
+  processes.
+
+.. code-block:: text
+
+    worker_processes auto;
+    worker_rlimit_nofile 65535;
+
+    events {
+        worker_connections 16384;
+    }
+
+Also make sure the proxy's read timeout (``proxy_read_timeout`` in nginx, 60
+seconds by default) is longer than the ping interval of your ASGI server.
+Otherwise the proxy will close connections that are idle.
+
+Consider disabling WebSocket compression
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Some ASGI servers, such as Uvicorn, enable the ``permessage-deflate`` WebSocket
+extension by default. It keeps a compression context for every connection,
+which can multiply the memory used per connection and adds CPU work to every
+message sent. If memory or broadcast latency matters more to you than
+bandwidth, disable it:
+
+.. code-block:: sh
+
+    uvicorn myproject.asgi:application --ws-per-message-deflate false
+
+Scale across machines
+~~~~~~~~~~~~~~~~~~~~~
+
+When a single machine is not enough, run more machines that share the same
+channel layer. Groups and ``channel_layer.send()`` work across all of them, and
+no sticky sessions are needed for WebSockets.
+
+After a deployment or a failure, every client tries to reconnect at the same
+time. Add a random delay (jitter) to the reconnection logic of your clients and
+restart servers gradually, so the reconnections are spread over time:
+
+.. code-block:: javascript
+
+    function reconnectDelay(attempt) {
+      const ceiling = Math.min(30000, 1000 * 2 ** attempt);
+      return Math.random() * ceiling;
+    }
+
+Messages sent while a client is reconnecting are not delivered; see
+:ref:`channel-layer-delivery`.
+
+
 Example Setups
 --------------
 
